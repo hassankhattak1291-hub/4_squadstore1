@@ -1,0 +1,62 @@
+name: Build
+run-name: Build (try ${{ inputs.attempt || '1' }})
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["blocked.txt", "**.md"]
+  workflow_dispatch:
+    inputs:
+      attempt:
+        description: Try number
+        default: "1"
+      runner:
+        description: Mac type
+        default: macos-latest
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
+    timeout-minutes: 60
+    outputs:
+      started: ${{ steps.start.outputs.started }}
+    env:
+      APP_VERSION: 1.0.${{ github.run_number }}
+      APP_BUILD: ${{ github.run_number }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - id: start
+        run: echo "started=yes" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - name: Build and publish the IPA
+        run: |
+          unzip -qo 4squad-store-source.zip
+          sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | grep -vi beta | sort -V | tail -1)"
+          command -v cmake || brew install cmake
+          bash Scripts/make-ipa.sh
+          gh release create "v$APP_VERSION" 4squad-Store.ipa --title "4squad Store $APP_VERSION" --notes "Install with siboot"
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/contents/blocked.txt" -f message="Add blocked list" -f content="$(base64 < blocked.txt | tr -d '\n')" || true
+
+  # If GitHub never gave the build a Mac, start a new try (12 at most).
+  retry:
+    needs: build
+    if: ${{ always() && !cancelled() && needs.build.result != 'success' && needs.build.outputs.started != 'yes' }}
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ATTEMPT: ${{ inputs.attempt || '1' }}
+          RUNNER: ${{ inputs.runner || 'macos-latest' }}
+        run: |
+          [ "$ATTEMPT" -lt 12 ] || { echo "Stopped after 12 tries. Run it again later."; exit 1; }
+          sleep 300
+          if [ "$RUNNER" = macos-latest ]; then NEXT=macos-26-intel; else NEXT=macos-latest; fi
+          gh workflow run main.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f attempt=$((ATTEMPT+1)) -f runner="$NEXT"
